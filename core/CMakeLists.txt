@@ -4,13 +4,17 @@ add_library(vise_offline_core STATIC
     src/fault_guard.cpp
     src/fiber_scheduler.cpp
     src/game_ui.cpp
+    src/game_watchdog.cpp
     src/hud_hint.cpp
     src/interaction_text.cpp
+    src/outfit_collections.cpp
+    src/vehicle_create.cpp
     src/inline_hook.cpp
     src/near_hook.cpp
     src/native_registry.cpp
     src/offline_core.cpp
     src/pattern_scanner.cpp
+    src/ped_spawn.cpp
     src/process_scanner.cpp
     src/profile.cpp
     src/text_labels.cpp

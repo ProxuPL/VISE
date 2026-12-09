@@ -713,6 +713,187 @@ end)
 
 A runnable version is [`scripts/examples/text_message.luau`](../scripts/examples/text_message.luau).
 
+## Dressing a Ped From an Outfit Collection
+
+The game keeps clothes in outfit collections. `MISC::_REQUEST_OUTFIT_COLLECTION` makes an empty one, and natives such as `MISC::_COPY_PED_OUTFIT_TO_COLLECTION` fill it with what a ped wears. To put a collection on a ped, the game has to load its look first. Its own scripts do that through a script task a mod can't wait on, so `MISC::_GET_APPEARANCE_OF_OUTFIT_COLLECTION` only gives the empty default. `VISE::_LOAD_OUTFIT_COLLECTION` asks the game to load it. After that the game's natives finish the job: read the collection's request, wait until it has streamed in, apply it.
+
+This example keeps a copy of the player's clothes on `F6` and puts it back on them on `F7`, for example after changing in a store. A copy of any other ped's outfit works the same way: pass that ped's handle to the copy.
+
+```luau
+local function player(): string
+    return vise.native.call("PLAYER::PLAYER_PED_ID", "->h")
+end
+
+local function release(coll: number)
+    vise.native.call("MISC::_RELEASE_OUTFIT_COLLECTION", "i32->", coll)
+end
+
+type Loading = { coll: number, req: string?, waited: number }
+
+local GIVE_UP_S = 5 -- seconds a load may take before the copy is let go
+local kept: number? = nil -- the copy: an outfit collection
+local loading: Loading? = nil
+
+-- One look at a load: true once the copy is on the player.
+local function poll(l: Loading): boolean
+    -- The request: 12 bytes, carried as a 16-byte "h" value.
+    local req = l.req or vise.native.call("MISC::_GET_APPEARANCE_OF_OUTFIT_COLLECTION", "i32->h", l.coll)
+    l.req = req
+    if not vise.native.call("MISC::_HAS_OUTFIT_REQUEST_LOADED", "h->b", req) then
+        return false
+    end
+    vise.native.call("INVENTORY::_APPLY_INVENTORY_ITEM_TO_PED", "h,h,b->b", player(), req, false)
+    return true
+end
+
+-- A reload or removal drops these variables, so let the copy go with them.
+vise.on_unload(function(reason: string)
+    if reason == "shutdown" then
+        return -- natives are unavailable, and the game is closing anyway
+    end
+    local coll = kept or (if loading then loading.coll else nil)
+    if coll ~= nil then
+        release(coll)
+    end
+end)
+
+vise.on_tick(function(dt: number)
+    if not vise.native.available() then
+        return
+    end
+    if vise.input.just_pressed("F6") and kept == nil and loading == nil then
+        local coll = vise.native.call("MISC::_REQUEST_OUTFIT_COLLECTION", "->i32")
+        -- The collection is alive now: let it go if the copy fails, even by an error.
+        local ok, copied = pcall(function(): boolean
+            return vise.native.call("MISC::_COPY_PED_OUTFIT_TO_COLLECTION", "h,i32->b", player(), coll)
+        end)
+        if ok and copied then
+            kept = coll
+        else
+            if not ok then
+                vise.log("the copy failed: " .. tostring(copied))
+            end
+            release(coll)
+        end
+    end
+    if vise.input.just_pressed("F7") and kept ~= nil and loading == nil then
+        local ok, taken = pcall(vise.native.call, "VISE::_LOAD_OUTFIT_COLLECTION", "i32->b", kept)
+        if ok and taken then
+            loading = { coll = kept, waited = 0 }
+        else
+            -- no loader on this VISE, or the game refused the load: say so and
+            -- let the copy go, so F6 can make a new one
+            vise.log("the copy could not be loaded: " .. (if ok then "the game refused it" else tostring(taken)))
+            release(kept)
+        end
+        kept = nil
+    end
+
+    local l = loading
+    if l == nil then
+        return
+    end
+    l.waited += dt
+    -- An error in a tick handler turns the handler off for good, so the load is
+    -- polled under pcall: on an error the copy is let go and the keys keep working.
+    local ok, done = pcall(poll, l)
+    if ok and not done and l.waited <= GIVE_UP_S then
+        return -- still loading
+    end
+    if not ok then
+        vise.log("the copy could not be put on: " .. tostring(done))
+    elseif not done then
+        vise.log("the copy did not load in time")
+    end
+    pcall(release, l.coll)
+    loading = nil
+end)
+```
+
+- It returns `true` when the game took the load, and `false` for a handle that is not a live collection with something in it.
+- In game 1.0.2.1 the request was ready on the same tick and streamed in within one to four ticks. The example gives up after five seconds and releases the collection, so a load that never finishes doesn't block the keys.
+- VISE turns a tick handler off for good when it raises, so the example polls under `pcall`: when a native call fails, it logs why, releases the collection and keeps listening for the keys.
+- A collection you made stays alive until you release it, even when the script that made it reloads, so the example releases its copy in `vise.on_unload` as well.
+- `INVENTORY::_APPLY_INVENTORY_ITEM_TO_PED` is the apply native's name in VISE's native map (other tools call it `APPLY_OUTFIT_REQUEST_TO_PED`). Its last argument was `false` in every test.
+- Release a collection you made only after the ped is dressed: releasing it drops its request.
+- A collection the game owns, such as the handle `PERSCHAR::_GET_HANDLE_OF_PERSCHAR_OUTFIT` gives for one of a story character's stored outfits, can be loaded and applied the same way. Don't release it.
+- Tested in game 1.0.2.1: the player put on the full outfit of a ped nearby (cap, shirt, belt and all), copied from that ped, then their own clothes from a copy made beforehand, and an outfit stored in the character's record.
+- After a fault in the game's code the native turns itself off until the game restarts; calls then raise an error.
+- Offered when the game's profile has `hooks.outfit_collections` (`profiles/1.0.2.1.json` does). Calling it on a VISE without it raises an error, so wrap the call in `pcall` if your mod should run there too.
+
+## Putting a Vehicle in the World
+
+`VISE::_CREATE_VEHICLE` puts a vehicle of any model in the world. The game's own create native, `VEHICLE::_CREATE_VEHICLE_FROM_SETUP_ASYNC`, hands back a script task that a mod has no way to make or wait on, so VISE hands the same request to the game's vehicle create queue directly. The model has to be loaded first, and the vehicle appears a tick or two later.
+
+This example puts a sedan six metres in front of the player on `F6`, facing their way:
+
+```luau
+local MODEL = "0xBF0A70C52349C98F" -- vise-validate: model-hash (a four-door sedan)
+local GIVE_UP_S = 5 -- seconds the model may take to load
+local KEEP_S = 3 -- seconds the model stays loaded after the game took the request
+
+local order: { phase: string, waited: number }? = nil
+
+local function release()
+    vise.native.call("STREAMING::SET_MODEL_AS_NO_LONGER_NEEDED", "u64->", MODEL)
+end
+
+vise.on_tick(function(dt: number)
+    if not vise.native.available() then
+        return
+    end
+    if vise.input.just_pressed("F6") and order == nil then
+        vise.native.call("STREAMING::REQUEST_MODEL", "u64->", MODEL)
+        order = { phase = "load", waited = 0 }
+    end
+    local o = order
+    if o == nil then
+        return
+    end
+    o.waited += dt
+    if o.phase == "made" then
+        -- keep the model until the vehicle is surely there, then let it go
+        if o.waited > KEEP_S then
+            release()
+            order = nil
+        end
+        return
+    end
+    if not vise.native.call("STREAMING::HAS_MODEL_LOADED", "u64->b", MODEL) then
+        if o.waited > GIVE_UP_S then
+            vise.log("the model did not load in time")
+            release()
+            order = nil
+        end
+        return
+    end
+    local me = vise.native.call("PLAYER::PLAYER_PED_ID", "->h")
+    local x, y, z = vise.native.call("ENTITY::GET_ENTITY_COORDS", "h,b->v3", me, true)
+    local fx, fy = vise.native.call("ENTITY::GET_ENTITY_FORWARD_VECTOR", "h->v3", me)
+    -- the heading is in radians: this one faces the player's way
+    local ok, taken = pcall(vise.native.call, "VISE::_CREATE_VEHICLE", "u64,v3,f32->i32",
+        MODEL, x + fx * 6, y + fy * 6, z + 0.5, math.atan2(-fx, fy))
+    if ok and taken == 0 then
+        return -- the queue is busy: ask again on the next tick
+    end
+    if ok and taken == 1 then
+        order = { phase = "made", waited = 0 }
+        return
+    end
+    vise.log("no vehicle: " .. (if ok then "the game refused the request" else tostring(taken)))
+    release()
+    order = nil
+end)
+```
+
+- It returns `1` when the game took the request, `0` when its queue was busy (ask again on a later tick) and `-1` when it refused it, for example for a model that isn't a vehicle.
+- It gives no handle. In game 1.0.2.1 the vehicle was there within a second, at the position asked for. To find it, look near that position for a vehicle of the model that wasn't there before: `ENTITY::_GET_ENTITIES_NEAR_POINT` (`"v3,f32,i32,i32->i32"`, type `2` for vehicles) into an item set, then `MISC::_GET_VEHICLE_FROM_INDEXED_ITEM` and `ENTITY::GET_ENTITY_MODEL` for each.
+- The heading is in radians, like the game's own entity headings.
+- Pick a spot clear of walls, steps and other vehicles: the vehicle goes where it is asked, whatever is there. Half a metre above the ground worked in every test.
+- The model must be loaded (`STREAMING::REQUEST_MODEL`, then `STREAMING::HAS_MODEL_LOADED`) before the call. Release it with `STREAMING::SET_MODEL_AS_NO_LONGER_NEEDED` once the vehicle is there.
+- After a fault in the game's code the native turns itself off until the game restarts; calls then raise an error.
+- Offered when the game's profile has `hooks.vehicle_create` (`profiles/1.0.2.1.json` does). Calling it on a VISE without it raises an error, so wrap the call in `pcall` if your mod should run there too.
+
 ## 8. Packaging a Luau Mod ZIP for Ignition / VISE
 
 Package your mod so users or launchers (Ignition, CNF-Larp, `vise-manage.py`) can extract it directly into `<runner-bin-dir>/` without overwriting VISE core files or user configs.
@@ -809,4 +990,47 @@ end
 ```
 
 `GameUI.capabilities` reports each surface as `"luau"`, `"native"`, or `false`.
-See [docs/game-ui-framework.md](game-ui-framework.md) and [docs/game-ui-native-bridge.md](game-ui-native-bridge.md) for the full API, provider contract, and surface status, [`scripts/examples/game_ui_tour.luau`](../scripts/examples/game_ui_tour.luau) for a compact F7 tour, and [`scripts/examples/game_ui_demo.luau`](../scripts/examples/game_ui_demo.luau) ([docs/game-ui-demo.md](game-ui-demo.md)) for the full capability demo.
+See [docs/game-ui-framework.md](game-ui-framework.md) and [docs/ui/README.md](ui/README.md) for the full API, provider contract, and surface status, [`scripts/examples/game_ui_tour.luau`](../scripts/examples/game_ui_tour.luau) for a compact F7 tour, and [`scripts/examples/game_ui_demo.luau`](../scripts/examples/game_ui_demo.luau) ([docs/game-ui-demo.md](game-ui-demo.md)) for the full capability demo.
+
+---
+
+## 10. Creating a Ped
+
+`VISE::_CREATE_PED` asks the game to create one ped at a point. It is for the few people a mod needs to show, not for filling the map: spawn what the player can reach, and let the rest live in your own records.
+
+```luau
+local model = "0x..." -- a 64-bit model hash from ENTITY::GET_ENTITY_MODEL
+local ok = vise.native.call("VISE::_CREATE_PED", "u64,v3,f32->i32",
+                            model, x, y, z, heading)
+-- 1 = the game accepted the request; 0 / an error = it did not
+```
+
+- The call does not block and does not return the ped. The game queues the spawn; poll `PED::GET_CLOSEST_PED` at the same point, then compare `ENTITY::GET_ENTITY_MODEL` with the model you asked for.
+- `STREAMING::REQUEST_MODEL` is called for you. A model that is still loading arrives later, so keep polling for a few seconds.
+- The ped is a normal ambient ped. Bind it to your own record, make it a mission entity if it must survive streaming, and `ENTITY::DELETE_ENTITY` it when the player leaves.
+- The native is registered only on build `1.0.2.1`, where `PED::_CREATE_PED_OUTFIT` (`0x04BC8DC0`) and `STREAMING::REQUEST_MODEL` (`0x04461060`) are verified. On another build it is absent; check `vise.native.resolve("VISE::_CREATE_PED")`.
+
+A small loop that keeps three people alive near the player:
+
+```luau
+vise.on_tick(function(dt)
+    spawn_acc = spawn_acc + dt
+    if spawn_acc < 2.0 then return end
+    spawn_acc = 0.0
+    local px, py, pz = player_pos()
+    -- drop peds farther than 200 m
+    for handle, rec in pairs(live) do
+        local x, y, z = entity_coords(handle)
+        if x and (x - px) ^ 2 + (y - py) ^ 2 + (z - pz) ^ 2 > 200 ^ 2 then
+            vise.native.call("ENTITY::DELETE_ENTITY", "buf->", handle_buffer(handle))
+            live[handle] = nil
+        end
+    end
+    -- ask for one more, behind the player
+    local h = player_heading()
+    local x, y = px + math.sin(h) * 30.0, py - math.cos(h) * 30.0
+    vise.native.call("VISE::_CREATE_PED", "u64,v3,f32->i32", model, x, y, pz, h)
+end)
+```
+
+Living World does exactly this: the records and the simulation cover the whole city, and only the three nemeses nearest the player are peds. When the player leaves, the ped is deleted and the record keeps its last position. That is enough for a world that feels alive without simulating a hundred actors at once.
