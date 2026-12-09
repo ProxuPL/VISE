@@ -5211,6 +5211,9 @@ void Trainer::configure_bodyguard(vise::NativeHandle player_ped, vise::NativeHan
     if (!inv_.ready() || !player_ped.valid() || !guard_ped.valid()) {
         return;
     }
+    const auto trace = [this](std::string_view stage) {
+        log(VISE_LOG_INFO, "[vise-menu] bgtrace configure=" + std::string(stage));
+    };
 
     int formation = 0;
     bool bg_god = false;
@@ -5221,33 +5224,68 @@ void Trainer::configure_bodyguard(vise::NativeHandle player_ped, vise::NativeHan
     }
 
     // Binary-verified 1.0.2.1 CPedGroup setup (NEVER call PLAYER::GET_PLAYER_GROUP!).
+    trace("group-lookup-begin");
     vise::NativeHandle group = inv_.call<vise::NativeHandle>(
         natives::hash::GET_PED_GROUP_INDEX, player_ped);
-    if (!group.valid() || !inv_.call<bool>(natives::hash::DOES_GROUP_EXIST, group)) {
+    trace("group-lookup-end");
+    if (!group.valid()) {
+        trace("group-create-begin");
         group = inv_.call<vise::NativeHandle>(natives::hash::CREATE_GROUP);
+        trace("group-create-end");
         if (group.valid()) {
+            trace("group-leader-begin");
             inv_.call<void>(natives::hash::SET_PED_AS_GROUP_LEADER, player_ped, group, true);
+            trace("group-leader-end");
+        }
+    } else {
+        trace("group-exists-begin");
+        const bool group_exists = inv_.call<bool>(natives::hash::DOES_GROUP_EXIST, group);
+        trace(std::string("group-exists-end result=") + (group_exists ? "1" : "0"));
+        if (!group_exists) {
+            trace("group-create-begin");
+            group = inv_.call<vise::NativeHandle>(natives::hash::CREATE_GROUP);
+            trace("group-create-end");
+            if (group.valid()) {
+                trace("group-leader-begin");
+                inv_.call<void>(natives::hash::SET_PED_AS_GROUP_LEADER, player_ped, group, true);
+                trace("group-leader-end");
+            }
         }
     }
 
     if (group.valid()) {
+        trace("group-config-separation-begin");
         inv_.call<void>(natives::hash::SET_GROUP_SEPARATION_RANGE, group, 250.0f);
+        trace("group-config-separation-end");
+        trace("group-config-formation-begin");
         inv_.call<void>(natives::hash::SET_GROUP_FORMATION, group, static_cast<int32_t>(formation));
+        trace("group-config-formation-end");
+        trace("group-config-member-begin");
         inv_.call<void>(natives::hash::SET_PED_AS_GROUP_MEMBER, guard_ped, group);
+        trace("group-config-member-end");
+        trace("group-config-teleport-begin");
         inv_.call<void>(natives::hash::SET_PED_CAN_TELEPORT_TO_LEADER, guard_ped, group, true);
+        trace("group-config-teleport-end");
     }
 
     // Match player's live relationship group AND override the ped's default group
     // (otherwise COP/SWAT peds revert to their default law group when a crime triggers!).
+    trace("relationship-lookup-begin");
     const uint32_t player_rel = inv_.call<uint32_t>(
         natives::hash::GET_PED_RELATIONSHIP_GROUP_HASH, player_ped);
+    trace("relationship-lookup-end");
     if (player_rel != 0u) {
+        trace("relationship-default-begin");
         inv_.call<void>(natives::hash::SET_PED_RELATIONSHIP_GROUP_DEFAULT, guard_ped, player_rel);
+        trace("relationship-default-end");
+        trace("relationship-hash-begin");
         inv_.call<void>(natives::hash::SET_PED_RELATIONSHIP_GROUP_HASH, guard_ped, player_rel);
+        trace("relationship-hash-end");
     }
 
     // Verified 1.0.2.1 ePedScriptConfigFlags (replaces removed SET_PED_NEVER_LEAVES_GROUP)
     // plus law/friendly-fire guards so SWAT/police bodyguards never turn on you during crimes.
+    trace("config-flags-begin");
     inv_.call<void>(natives::hash::SET_PED_CONFIG_FLAG, guard_ped,
                     natives::ped_config_flag::DONT_INFLUENCE_WANTED_LEVEL, true);
     inv_.call<void>(natives::hash::SET_PED_CONFIG_FLAG, guard_ped,
@@ -5264,10 +5302,12 @@ void Trainer::configure_bodyguard(vise::NativeHandle player_ped, vise::NativeHan
                     natives::ped_config_flag::KEEP_RELATIONSHIP_GROUP_AFTER_CLEANUP, true);
     inv_.call<void>(natives::hash::SET_PED_KEEP_TASK, guard_ped, true);
     inv_.call<void>(natives::hash::SET_PED_FLEE_ATTRIBUTES, guard_ped, static_cast<int32_t>(0), false);
+    trace("config-flags-end");
 
     // Verified 1.0.2.1 combat attributes, ability & accuracy (100 auto-sets PerfectAccuracy).
     // Also explicitly clear AlwaysFlee (8) & FleeWhilstInVehicle (65) and disable entry/bullet
     // panic reactions (36, 38, 42) so bodyguards never flee when you carjack or start a fight.
+    trace("combat-config-begin");
     inv_.call<void>(natives::hash::SET_PED_COMBAT_ATTRIBUTES, guard_ped, static_cast<int32_t>(6), true);
     inv_.call<void>(natives::hash::SET_PED_COMBAT_ATTRIBUTES, guard_ped, static_cast<int32_t>(7), true);
     inv_.call<void>(natives::hash::SET_PED_COMBAT_ATTRIBUTES, guard_ped, static_cast<int32_t>(8), false);
@@ -5279,13 +5319,19 @@ void Trainer::configure_bodyguard(vise::NativeHandle player_ped, vise::NativeHan
     inv_.call<void>(natives::hash::SET_PED_COMBAT_ATTRIBUTES, guard_ped, static_cast<int32_t>(107), true);
     inv_.call<void>(natives::hash::SET_PED_COMBAT_ABILITY, guard_ped, static_cast<int32_t>(2));
     inv_.call<void>(natives::hash::SET_PED_ACCURACY, guard_ped, static_cast<int32_t>(100));
+    trace("combat-config-end");
 
     // GTA VI native Buddy link.
+    trace("buddy-link-begin");
     inv_.call<void>(natives::hash::BUDDY_ADD_PED, player_ped, guard_ped);
+    trace("buddy-add-ped-end");
     inv_.call<void>(natives::hash::SET_ENABLE_BUDDY_MODE, guard_ped, true);
+    trace("buddy-mode-end");
 
     if (bg_god) {
+        trace("god-mode-begin");
         inv_.call<void>(natives::hash::SET_ENTITY_INVINCIBLE, guard_ped, true);
+        trace("god-mode-end");
     }
 }
 
@@ -15555,10 +15601,15 @@ void Trainer::begin_bodyguard_spawn_on_tick(vise::NativeHandle ped, uint64_t mod
     // submitting earlier can fault title code on an invalid appearance entry
     // (0xC0000005 at RVA 0x053822C6 on the title's job worker). Fall back to the
     // plain native when the outfit-aware path is unavailable for this build/model.
-    if (!scarlett::request_model_wearing(model_hash64, pending_bg_spawn_.wear)) {
+    const bool wear_request_started =
+        scarlett::request_model_wearing(model_hash64, pending_bg_spawn_.wear);
+    if (!wear_request_started) {
         pending_bg_spawn_.wear = scarlett::ModelWearRequest{};
         inv_.call<void>(natives::hash::REQUEST_MODEL, model_hash64);
     }
+    log(VISE_LOG_INFO,
+        "[vise-menu] bgtrace model=" + format_hash64(model_hash64) +
+        " stage=request-started path=" + (wear_request_started ? "outfit-aware" : "native-fallback"));
     notify("Spawning bodyguard: " + pending_bg_spawn_.label + "...");
 }
 
@@ -15600,6 +15651,11 @@ void Trainer::advance_bodyguard_spawn(vise::NativeHandle ped, double dt) {
     if (pending_bg_spawn_.phase == BodyguardSpawnPhase::Idle) {
         return;
     }
+    const auto trace = [&](std::string_view stage) {
+        log(VISE_LOG_INFO,
+            "[vise-menu] bgtrace model=" + format_hash64(pending_bg_spawn_.model_hash) +
+            " stage=" + std::string(stage));
+    };
     pending_bg_spawn_.elapsed_sec += dt;
     pending_bg_spawn_.poll_timer_sec += dt;
 
@@ -15661,6 +15717,7 @@ void Trainer::advance_bodyguard_spawn(vise::NativeHandle ped, double dt) {
         constexpr int32_t kMaxTaskSubmitRetries = 30;
         const int32_t retries = pending_bg_spawn_.spawn_task.submit_retries;
         std::string reason;
+        trace("submit-task-begin");
         if (!scarlett::submit_ped_create_task(
                 inv_,
                 pending_bg_spawn_.model_hash,
@@ -15671,13 +15728,17 @@ void Trainer::advance_bodyguard_spawn(vise::NativeHandle ped, double dt) {
             if (scarlett::game_image_base() != 0u &&
                 scarlett::is_transient_task_token_reason(reason) &&
                 retries < kMaxTaskSubmitRetries) {
+                trace("submit-task-transient:" + reason);
                 pending_bg_spawn_.spawn_task.submit_retries = retries + 1;
                 return;
             }
             const std::string detail = reason.empty() ? "unknown" : reason;
+            trace("submit-task-failed:" + detail);
             abort_spawn("Bodyguard spawner unavailable (" + detail + ")");
             return;
         }
+        trace("submit-task-ok slot=" + std::to_string(pending_bg_spawn_.spawn_task.tls_slot) +
+              " strong=" + std::to_string(pending_bg_spawn_.spawn_task.strong_handle));
         pending_bg_spawn_.phase = BodyguardSpawnPhase::WaitingSpawnTask;
         pending_bg_spawn_.elapsed_sec = 0.0;
         return;
@@ -15690,26 +15751,54 @@ void Trainer::advance_bodyguard_spawn(vise::NativeHandle ped, double dt) {
         if (poll == 0) {
             return;
         }
-        if (poll < 0 || !guard_ped.valid() || !inv_.call<bool>(natives::hash::DOES_ENTITY_EXIST, guard_ped)) {
+        trace("task-complete poll=" + std::to_string(poll) +
+              " refused=" + (refused ? "1" : "0") +
+              " handle=" + format_hash64(guard_ped.lo) + "," + format_hash64(guard_ped.hi));
+        if (poll < 0 || !guard_ped.valid()) {
             abort_spawn(refused ? ("Engine refused bodyguard spawn: " + pending_bg_spawn_.label)
                                 : ("Bodyguard spawn failed: " + pending_bg_spawn_.label));
             return;
         }
 
+        trace("entity-exists-begin");
+        const bool guard_exists = inv_.call<bool>(natives::hash::DOES_ENTITY_EXIST, guard_ped);
+        trace(std::string("entity-exists-end result=") + (guard_exists ? "1" : "0"));
+        if (!guard_exists) {
+            abort_spawn("Bodyguard spawn failed: " + pending_bg_spawn_.label);
+            return;
+        }
+
+        trace("visibility-begin");
         (void)scarlett::set_entity_visibility_safe(inv_, guard_ped, true);
+        trace("visibility-end");
+        trace("mission-entity-begin");
         inv_.call<void>(natives::hash::SET_ENTITY_AS_MISSION_ENTITY, guard_ped, true, true);
-        if (pending_bg_spawn_.source_outfit_ped.valid() &&
-            inv_.call<bool>(natives::hash::DOES_ENTITY_EXIST, pending_bg_spawn_.source_outfit_ped)) {
-            (void)copy_outfit_between_peds(pending_bg_spawn_.source_outfit_ped, guard_ped);
+        trace("mission-entity-end");
+        if (pending_bg_spawn_.source_outfit_ped.valid()) {
+            trace("source-ped-exists-begin");
+            const bool source_exists = inv_.call<bool>(
+                natives::hash::DOES_ENTITY_EXIST, pending_bg_spawn_.source_outfit_ped);
+            trace(std::string("source-ped-exists-end result=") + (source_exists ? "1" : "0"));
+            if (source_exists) {
+                trace("copy-outfit-begin");
+                (void)copy_outfit_between_peds(pending_bg_spawn_.source_outfit_ped, guard_ped);
+                trace("copy-outfit-end");
+            }
         }
 
         const auto cur_ped = ped.valid() ? ped : get_player_ped();
         if (cur_ped.valid()) {
+            trace("prune-bodyguards-begin");
             prune_invalid_bodyguards();
+            trace("prune-bodyguards-end");
+            trace("configure-bodyguard-begin");
             configure_bodyguard(cur_ped, guard_ped);
+            trace("configure-bodyguard-end");
         }
+        trace("track-bodyguard-begin");
         bodyguards_.push_back(TrackedBodyguard{guard_ped, false});
         bodyguard_count_cached_.store(bodyguards_.size(), std::memory_order_release);
+        trace("track-bodyguard-end");
 
         abort_spawn("Spawned bodyguard: " + pending_bg_spawn_.label);
     }
