@@ -539,6 +539,33 @@ enum class GiveItemFit : uint64_t {
                                          bool& out_refused) noexcept;
 
 // ---------------------------------------------------------------------------
+// Ped model + own-outfit request (1.0.2.1)
+// ---------------------------------------------------------------------------
+// Streaming a model together with one of its own outfits keeps the generated
+// appearance data (head, eyes, hair, clothes) known to the game before an async
+// ped-create task runs. A plain REQUEST_MODEL can report the model resident while
+// that data is still being assembled, and the create task then reads an invalid
+// entry inside title code (0xC0000005 on the title's job worker, RVA 0x053822C6)
+// where no script-side handler exists. RVAs and prologue bytes from Z-ROX research
+// (credit KLVS and Z-ROX), cross-checked against the Modmee Character Editor
+// (GPL-3.0); reimplemented here for VISE (MIT).
+struct ModelWearRequest {
+    uint32_t model_id = 0u;
+    uint32_t outfit[4]{}; // 4-cell outfit id; outfit[3] must be 0 for the request
+    uint16_t word = 0u;   // model request index word (low 14 bits = slot, 0 = refused)
+    bool active = false;  // outfit-aware request in flight
+};
+
+// Prefers streaming `model_hash` with its own (first) outfit. Returns true and fills
+// `out` when the outfit-aware request was issued; on false the caller must fall back
+// to the plain REQUEST_MODEL native.
+[[nodiscard]] bool request_model_wearing(uint64_t model_hash, ModelWearRequest& out) noexcept;
+
+// Ready gate for the WaitingModel phase: true when the outfit-aware data is resident
+// (always true when `req` is inactive, so the caller's native gate applies alone).
+[[nodiscard]] bool model_wearing_loaded(const ModelWearRequest& req) noexcept;
+
+// ---------------------------------------------------------------------------
 // Story Character Inventory Wardrobe (Jason / Lucia)
 // Attribution (MIT License): ACDevkit/Kerosene (src/wardrobe.cpp).
 // ---------------------------------------------------------------------------

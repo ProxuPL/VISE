@@ -835,6 +835,8 @@ private:
         vise::Vec3 spawn_pos{};
         float spawn_heading = 0.0f;
         vise::NativeHandle source_outfit_ped{};
+        scarlett::ModelWearRequest wear{}; // outfit-aware model request (appearance-data crash guard)
+        double wear_req_at_sec = 0.0;
         scarlett::AsyncEntityTask spawn_task{};
         double elapsed_sec = 0.0;
         double poll_timer_sec = 0.0;
