@@ -54,6 +54,11 @@ constexpr uintptr_t kRvaPedPoolPtr           = 0x0ABB6918u;
 constexpr uintptr_t kRvaObjectPoolPtr        = 0x0ABBE2E8u; // Binary-verified CObject_InitPool (0x05AD8EC0, joaat("Object")=0x39958261, stride 0x110)
 constexpr uintptr_t kRvaTaskPin              = 0x0381A110u; // Strong-handle pin helper (holder[4], task*)
 constexpr uintptr_t kRvaTaskUnpin            = 0x0205D410u; // Strong-handle unpin helper (holder[4], nullptr)
+constexpr uintptr_t kRvaArchetypeFromHash    = 0x000BF810u; // model hash -> archetype + model id (out u32*)
+constexpr uintptr_t kRvaPedOutfitList        = 0x00FB4C70u; // model -> own outfit list (+4 count, +8 data*)
+constexpr uintptr_t kRvaPedOutfitId          = 0x0075E940u; // (model_id, outfit_hash) -> 4-cell outfit id
+constexpr uintptr_t kRvaModelRequest         = 0x007A0F90u; // model request carrying its own outfit
+constexpr uintptr_t kRvaPedOutfitLoaded      = 0x0032AC60u; // (model_id, outfit id, 0) -> appearance resident?
 constexpr uintptr_t kRvaVehicleLockRecord    = 0x000F7490u;
 constexpr uintptr_t kRvaVisibilityComp       = 0x04FF0CE0u;
 constexpr uintptr_t kRvaVehicleModComp       = 0x04E681D0u;
@@ -3318,6 +3323,145 @@ bool is_transient_task_token_reason(std::string_view reason) noexcept {
     constexpr std::string_view kNoTokenPrefix = "no_task_token";
     return reason.size() >= kNoTokenPrefix.size() &&
            reason.substr(0u, kNoTokenPrefix.size()) == kNoTokenPrefix;
+}
+
+// ---------------------------------------------------------------------------
+// Ped model + own-outfit request
+// ---------------------------------------------------------------------------
+// See the header block on ModelWearRequest for why this exists: the async ped
+// create task can fault inside title code when a partially generated ped's
+// appearance data is not resident yet. Prologue-verified direct calls, same
+// safety pattern as seh_request_outfit_collection / verify_metaped_remove_prologues.
+namespace {
+
+struct alignas(16) OutfitId {
+    uint32_t v[4];
+};
+
+constexpr uint32_t kInvalidModelId      = 0x3FFFFFu;
+constexpr uint8_t  kModelRequestFlagsScript = 6u; // MODEL_REQUEST_FLAGS_SCRIPT
+constexpr uint16_t kModelRequestIndexMask   = 0x3FFFu;
+
+bool wear_prologues_ok(uintptr_t base) noexcept {
+    static constexpr uint8_t kArchetype[16] = {
+        0x56u, 0x57u, 0x55u, 0x53u, 0x48u, 0x85u, 0xC9u, 0x74u,
+        0x4Bu, 0x44u, 0x8Bu, 0x15u, 0xB4u, 0x64u, 0x61u, 0x07u};
+    static constexpr uint8_t kOutfitList[16] = {
+        0x56u, 0x57u, 0x53u, 0x48u, 0x83u, 0xECu, 0x20u, 0x48u,
+        0x8Bu, 0x3Du, 0xC2u, 0x49u, 0x8Fu, 0x06u, 0x48u, 0x85u};
+    static constexpr uint8_t kOutfitId[16] = {
+        0x56u, 0x48u, 0x83u, 0xECu, 0x20u, 0x48u, 0xB8u, 0x00u,
+        0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x03u, 0xFFu, 0x44u};
+    static constexpr uint8_t kModelRequest[16] = {
+        0x41u, 0x57u, 0x41u, 0x56u, 0x41u, 0x55u, 0x41u, 0x54u,
+        0x56u, 0x57u, 0x55u, 0x53u, 0x48u, 0x83u, 0xECu, 0x38u};
+    static constexpr uint8_t kOutfitLoaded[16] = {
+        0x41u, 0x56u, 0x56u, 0x57u, 0x53u, 0x48u, 0x83u, 0xECu,
+        0x38u, 0x89u, 0xC8u, 0xF7u, 0xD0u, 0xA9u, 0xFFu, 0xFFu};
+    return matches_code_prologue(base, kRvaArchetypeFromHash, kArchetype, sizeof(kArchetype)) &&
+           matches_code_prologue(base, kRvaPedOutfitList, kOutfitList, sizeof(kOutfitList)) &&
+           matches_code_prologue(base, kRvaPedOutfitId, kOutfitId, sizeof(kOutfitId)) &&
+           matches_code_prologue(base, kRvaModelRequest, kModelRequest, sizeof(kModelRequest)) &&
+           matches_code_prologue(base, kRvaPedOutfitLoaded, kOutfitLoaded, sizeof(kOutfitLoaded));
+}
+
+} // namespace
+
+bool request_model_wearing(uint64_t model_hash, ModelWearRequest& out) noexcept {
+    out = ModelWearRequest{};
+    const uintptr_t base = game_image_base();
+    if (base == 0u || model_hash == 0u || !wear_prologues_ok(base)) {
+        return false;
+    }
+#if defined(_MSC_VER)
+    __try {
+#endif
+        const auto archetype_fn = reinterpret_cast<uintptr_t (*)(uint64_t, uint32_t*, uint8_t)>(
+            base + kRvaArchetypeFromHash);
+        uint32_t model_id = kInvalidModelId;
+        const uintptr_t arch = archetype_fn(model_hash, &model_id, 0u);
+        if (arch == 0u || (model_id & kInvalidModelId) == kInvalidModelId) {
+            return false;
+        }
+
+        const auto list_fn = reinterpret_cast<uintptr_t (*)(uint64_t)>(base + kRvaPedOutfitList);
+        const uintptr_t list = list_fn(model_hash);
+        uint32_t count = 0u;
+        uintptr_t data = 0u;
+        if (list == 0u || !safe_read(list + 4u, count) || !safe_read(list + 8u, data) ||
+            data == 0u || count == 0u || count > 1024u) {
+            return false;
+        }
+        uint32_t outfit_hash = 0u;
+        for (uint32_t i = 0u; i < count && outfit_hash == 0u; ++i) {
+            if (!safe_read(data + 0x20u * static_cast<uintptr_t>(i), outfit_hash)) {
+                return false;
+            }
+        }
+        if (outfit_hash == 0u) {
+            return false;
+        }
+
+        const auto id_fn = reinterpret_cast<void (*)(OutfitId*, uint32_t, uint32_t)>(
+            base + kRvaPedOutfitId);
+        OutfitId outfit{};
+        id_fn(&outfit, model_id, outfit_hash);
+        if (outfit.v[0] == 0u) {
+            return false;
+        }
+        outfit.v[3] = 0u;
+
+        const auto request_fn = reinterpret_cast<void (*)(uint16_t*, const uint32_t*, const OutfitId*,
+                                                          const uint32_t*, uint8_t, uint8_t, uint8_t,
+                                                          const void*)>(base + kRvaModelRequest);
+        uint16_t word = 0u;
+        const uint32_t zero = 0u;
+        const uint8_t extra[16]{};
+        request_fn(&word, &model_id, &outfit, &zero, kModelRequestFlagsScript, 1u, 1u, extra);
+        if ((word & kModelRequestIndexMask) == 0u) {
+            return false;
+        }
+
+        out.model_id = model_id;
+        out.outfit[0] = outfit.v[0];
+        out.outfit[1] = outfit.v[1];
+        out.outfit[2] = outfit.v[2];
+        out.outfit[3] = 0u;
+        out.word = word;
+        out.active = true;
+        return true;
+#if defined(_MSC_VER)
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        out = ModelWearRequest{};
+        return false;
+    }
+#endif
+}
+
+bool model_wearing_loaded(const ModelWearRequest& req) noexcept {
+    if (!req.active) {
+        return true;
+    }
+    const uintptr_t base = game_image_base();
+    if (base == 0u || !wear_prologues_ok(base)) {
+        return true; // cannot verify -> do not block the spawn (native gate still applies)
+    }
+#if defined(_MSC_VER)
+    __try {
+#endif
+        const auto loaded_fn = reinterpret_cast<uint8_t (*)(uint32_t, const OutfitId*, uint32_t)>(
+            base + kRvaPedOutfitLoaded);
+        OutfitId outfit{};
+        outfit.v[0] = req.outfit[0];
+        outfit.v[1] = req.outfit[1];
+        outfit.v[2] = req.outfit[2];
+        outfit.v[3] = 0u;
+        return loaded_fn(req.model_id, &outfit, 0u) != 0u;
+#if defined(_MSC_VER)
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return true;
+    }
+#endif
 }
 
 bool submit_ped_create_task(const natives::Invoker& inv,

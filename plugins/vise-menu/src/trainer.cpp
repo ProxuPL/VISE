@@ -15550,7 +15550,15 @@ void Trainer::begin_bodyguard_spawn_on_tick(vise::NativeHandle ped, uint64_t mod
     };
     pending_bg_spawn_.source_outfit_ped = source_outfit_ped;
 
-    inv_.call<void>(natives::hash::REQUEST_MODEL, model_hash64);
+    // Prefer streaming the model with its own outfit so its generated appearance
+    // data (head/eyes/hair/clothes) is resident before the async create task runs;
+    // submitting earlier can fault title code on an invalid appearance entry
+    // (0xC0000005 at RVA 0x053822C6 on the title's job worker). Fall back to the
+    // plain native when the outfit-aware path is unavailable for this build/model.
+    if (!scarlett::request_model_wearing(model_hash64, pending_bg_spawn_.wear)) {
+        pending_bg_spawn_.wear = scarlett::ModelWearRequest{};
+        inv_.call<void>(natives::hash::REQUEST_MODEL, model_hash64);
+    }
     notify("Spawning bodyguard: " + pending_bg_spawn_.label + "...");
 }
 
@@ -15617,6 +15625,24 @@ void Trainer::advance_bodyguard_spawn(vise::NativeHandle ped, double dt) {
         pending_bg_spawn_.poll_timer_sec = 0.0;
         if (!inv_.call<bool>(natives::hash::HAS_MODEL_LOADED, pending_bg_spawn_.model_hash)) {
             return;
+        }
+        // Outfit-aware request: also wait for the model's own appearance data to be
+        // resident, re-issuing the request every 2 s (reference behaviour: Modmee/Z-ROX
+        // request_model_wearing). A create task submitted before this gate can read an
+        // invalid appearance entry inside title code and crash the process.
+        if (pending_bg_spawn_.wear.active) {
+            pending_bg_spawn_.wear_req_age_sec += dt;
+            if (!scarlett::model_wearing_loaded(pending_bg_spawn_.wear)) {
+                if (pending_bg_spawn_.wear_req_age_sec >= 2.0) {
+                    pending_bg_spawn_.wear_req_age_sec = 0.0;
+                    if (!scarlett::request_model_wearing(pending_bg_spawn_.model_hash,
+                                                         pending_bg_spawn_.wear)) {
+                        pending_bg_spawn_.wear = scarlett::ModelWearRequest{};
+                        inv_.call<void>(natives::hash::REQUEST_MODEL, pending_bg_spawn_.model_hash);
+                    }
+                }
+                return;
+            }
         }
 
         const auto cur_ped = ped.valid() ? ped : get_player_ped();
